@@ -163,6 +163,12 @@
   "notAuthenticated": {
     "message": "La sesión de Bizneo no está autenticada"
   },
+  "notAuthenticatedTitle": {
+    "message": "Sesión de Bizneo cerrada"
+  },
+  "notAuthenticatedMessage": {
+    "message": "Inicia sesión en Bizneo para que los recordatorios puedan seguir comprobando tu fichaje."
+  },
   "httpError": {
     "message": "Bizneo devolvió HTTP $STATUS$",
     "placeholders": {

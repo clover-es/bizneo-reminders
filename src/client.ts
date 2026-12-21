@@ -1,6 +1,24 @@
 import { parseChrono, type ParsedChrono } from "./parser/chrono.js";
+import { parseScheduling, type ParsedScheduling } from "./parser/scheduling.js";
 import type { ReminderConfig } from "./config.js";
 import { t } from "./i18n.js";
+
+export class NotAuthenticatedError extends Error {
+  constructor() {
+    super(t("notAuthenticated"));
+    this.name = "NotAuthenticatedError";
+  }
+}
+
+function isUnauthenticatedResponse(response: Response): boolean {
+  if (response.status === 401 || response.status === 403 || response.status === 302) {
+    return true;
+  }
+  if (response.redirected || /\/users\/sign_in|\/welcome/.test(response.url)) {
+    return true;
+  }
+  return false;
+}
 
 export class BizneoClient {
   constructor(private readonly config: ReminderConfig) {}
@@ -21,14 +39,45 @@ export class BizneoClient {
         "HX-Trigger": "chronometer-wrapper"
       }
     });
-    if (!response.ok || response.redirected || /\/users\/sign_in|\/welcome/.test(response.url)) {
-      throw new Error(response.status === 401 || response.status === 403 ? t("notAuthenticated") : t("httpError", String(response.status)));
+    if (isUnauthenticatedResponse(response)) {
+      throw new NotAuthenticatedError();
+    }
+    if (!response.ok) {
+      throw new Error(t("httpError", String(response.status)));
     }
     const html = await response.text();
     if (html.includes('id="new_user"') || html.includes("Sign in to your account")) {
-      throw new Error(t("notAuthenticated"));
+      throw new NotAuthenticatedError();
     }
     return parseChrono(html);
+  }
+
+  async fetchScheduling(dateStr: string): Promise<ParsedScheduling> {
+    if (!this.config.tenant || !this.config.userId) {
+      throw new Error(t("configBeforeQuery"));
+    }
+    const url = `https://${this.config.tenant}.bizneohr.com/hub_page/scheduling`;
+    const response = await fetch(url, {
+      credentials: "include",
+      cache: "no-store",
+      headers: {
+        "Accept": "*/*",
+        "HX-Current-URL": `https://${this.config.tenant}.bizneohr.com/`,
+        "HX-Request": "true",
+        "X-No-Layout": "true"
+      }
+    });
+    if (isUnauthenticatedResponse(response)) {
+      throw new NotAuthenticatedError();
+    }
+    if (!response.ok) {
+      throw new Error(t("httpError", String(response.status)));
+    }
+    const html = await response.text();
+    if (html.includes('id="new_user"') || html.includes("Sign in to your account")) {
+      throw new NotAuthenticatedError();
+    }
+    return parseScheduling(html, dateStr);
   }
 
   async performChrono(action: "checkIn" | "pause" | "resume" | "checkOut"): Promise<ParsedChrono> {

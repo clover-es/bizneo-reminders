@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BizneoClient } from "../src/client.js";
+import { BizneoClient, NotAuthenticatedError } from "../src/client.js";
 import { defaultConfig } from "../src/config.js";
 
 const workingChrono = `
@@ -105,5 +105,48 @@ describe("BizneoClient.performChrono", () => {
     expect(body.get("kind")).toBe("working_time");
     expect(body.get("user_id")).toBe("42");
     fetchMock.mockRestore();
+  });
+
+  it("fetches and parses /hub_page/scheduling for day-off detection", async () => {
+    const schedulingHtml = `
+      <div class="swiper-slide">
+        <div class="group schedule-assigment is-striped is-aquamarine" data-timeline-drag-item="day-off">
+          <b>Rest day</b>
+        </div>
+        <a href="/time-attendance/schedule/42?date=2026-12-21"></a>
+      </div>`;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response(schedulingHtml));
+
+    const result = await new BizneoClient({ ...defaultConfig(), tenant: "tenant", userId: "42" }).fetchScheduling("2026-12-21");
+
+    const [url, request] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("https://tenant.bizneohr.com/hub_page/scheduling");
+    expect(request?.headers).toMatchObject({
+      "HX-Current-URL": "https://tenant.bizneohr.com/",
+      "HX-Request": "true",
+      "X-No-Layout": "true"
+    });
+    expect(result).toEqual({ found: true, isDayOff: true, scheduledMinutes: 0, reason: "rest" });
+    fetchMock.mockRestore();
+  });
+
+  it("throws NotAuthenticatedError on HTTP 302, 401, or login HTML", async () => {
+    const client = new BizneoClient({ ...defaultConfig(), tenant: "tenant", userId: "42" });
+
+    const fetchMock302 = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("", { status: 302 }));
+    await expect(client.fetchChrono()).rejects.toBeInstanceOf(NotAuthenticatedError);
+    fetchMock302.mockRestore();
+
+    const fetchMock401 = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("", { status: 401 }));
+    await expect(client.fetchChrono()).rejects.toBeInstanceOf(NotAuthenticatedError);
+    fetchMock401.mockRestore();
+
+    const fetchMockLogin = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response('<form id="new_user">Sign in to your account</form>'));
+    await expect(client.fetchChrono()).rejects.toBeInstanceOf(NotAuthenticatedError);
+    fetchMockLogin.mockRestore();
+
+    const fetchMockSched302 = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("", { status: 302 }));
+    await expect(client.fetchScheduling("2026-12-21")).rejects.toBeInstanceOf(NotAuthenticatedError);
+    fetchMockSched302.mockRestore();
   });
 });

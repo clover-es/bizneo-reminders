@@ -1,5 +1,5 @@
 import { defaultConfig, validateConfig, type ReminderConfig } from "./config.js";
-import { BizneoClient } from "./client.js";
+import { BizneoClient, NotAuthenticatedError } from "./client.js";
 import { parseBizneoDate, type ParsedChrono } from "./parser/chrono.js";
 import { t } from "./i18n.js";
 import {
@@ -14,11 +14,19 @@ import {
 const ALARM_NAME = "bizneo-reminder-check";
 const STORAGE_KEY = "reminderConfig";
 const STATE_KEY = "reminderRuntime";
+const SCHEDULING_CACHE_MS = 15 * 60000;
+const NOT_AUTHENTICATED_RULE = "notAuthenticated";
+
+type NotificationKind = ReminderRule | typeof NOT_AUTHENTICATED_RULE;
 
 interface RuntimeState {
   pauseStartedAt?: string;
   stoppedStartedAt?: string;
   breakDoneDate?: string;
+  schedulingDate?: string;
+  schedulingCheckedAt?: string;
+  schedulingIsDayOff?: boolean;
+  schedulingScheduledMinutes?: number;
   lastNotified?: Partial<Record<string, string>>;
   snoozedUntil?: Partial<Record<string, string>>;
   lastCheckAt?: string;
@@ -62,10 +70,10 @@ function actionButtonTitle(rule: ReminderRule): string {
   }
 }
 
-function parseNotificationRule(notificationId: string): ReminderRule | undefined {
+function parseNotificationRule(notificationId: string): NotificationKind | undefined {
   if (!notificationId.startsWith("bizneo-")) return undefined;
   const parts = notificationId.slice("bizneo-".length).split("-");
-  return parts[0] as ReminderRule;
+  return parts[0] as NotificationKind;
 }
 
 function getAllNotifications(): Promise<Record<string, unknown>> {
@@ -120,12 +128,46 @@ async function checkReminders(force = false): Promise<CheckResult> {
 
   const runtime = await loadRuntime();
   try {
-    const chrono = await new BizneoClient(config).fetchChrono();
+    const client = new BizneoClient(config);
+    const chrono = await client.fetchChrono();
     const now = new Date();
     const todayStr = getLocalDateString(now, config.timeZone);
     const currentMinutes = minutesSinceMidnight(now, config.timeZone);
     const breakStart = timeValue(config.morningBreak.start);
     const breakEnd = timeValue(config.morningBreak.end);
+
+    if (!chrono.isDayOff && chrono.status === "stopped" && (chrono.loggedMinutes ?? 0) === 0) {
+      const cacheFresh = !force
+        && runtime.schedulingDate === todayStr
+        && Boolean(runtime.schedulingCheckedAt)
+        && (now.getTime() - new Date(runtime.schedulingCheckedAt!).getTime()) < SCHEDULING_CACHE_MS;
+
+      if (cacheFresh) {
+        if (runtime.schedulingIsDayOff) {
+          chrono.isDayOff = true;
+        } else if (runtime.schedulingScheduledMinutes !== undefined && chrono.scheduledMinutes === undefined) {
+          chrono.scheduledMinutes = runtime.schedulingScheduledMinutes;
+        }
+      } else {
+        try {
+          const scheduling = await client.fetchScheduling(todayStr);
+          runtime.schedulingDate = todayStr;
+          runtime.schedulingCheckedAt = now.toISOString();
+          runtime.schedulingIsDayOff = scheduling.isDayOff;
+          runtime.schedulingScheduledMinutes = scheduling.scheduledMinutes;
+          if (scheduling.isDayOff) {
+            chrono.isDayOff = true;
+          } else if (scheduling.scheduledMinutes !== undefined && chrono.scheduledMinutes === undefined) {
+            chrono.scheduledMinutes = scheduling.scheduledMinutes;
+          }
+        } catch (schedulingError) {
+          if (schedulingError instanceof NotAuthenticatedError) {
+            throw schedulingError;
+          }
+          console.warn("Failed to fetch Bizneo scheduling:", schedulingError);
+        }
+      }
+    }
 
     if (chrono.status === "paused" && !runtime.pauseStartedAt) runtime.pauseStartedAt = now.toISOString();
     if (chrono.status !== "paused") delete runtime.pauseStartedAt;
@@ -204,8 +246,8 @@ async function checkReminders(force = false): Promise<CheckResult> {
       });
       nextNotifications[reminder.rule] = now.toISOString();
     }
-    const activeRules = new Set(active.map(reminder => reminder.rule));
-    for (const rule of Object.keys(nextNotifications) as ReminderRule[]) {
+    const activeRules = new Set<string>(active.map(reminder => reminder.rule));
+    for (const rule of Object.keys(nextNotifications) as NotificationKind[]) {
       if (!activeRules.has(rule)) {
         delete nextNotifications[rule];
         delete nextSnoozed[rule];
@@ -224,6 +266,10 @@ async function checkReminders(force = false): Promise<CheckResult> {
       pauseStartedAt: runtime.pauseStartedAt,
       stoppedStartedAt: runtime.stoppedStartedAt,
       breakDoneDate: runtime.breakDoneDate,
+      schedulingDate: runtime.schedulingDate,
+      schedulingCheckedAt: runtime.schedulingCheckedAt,
+      schedulingIsDayOff: runtime.schedulingIsDayOff,
+      schedulingScheduledMinutes: runtime.schedulingScheduledMinutes,
       lastNotified: nextNotifications,
       snoozedUntil: nextSnoozed,
       lastCheckAt: result.checkedAt,
@@ -235,7 +281,45 @@ async function checkReminders(force = false): Promise<CheckResult> {
     return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await chrome.storage.local.set({ [STATE_KEY]: { ...runtime, lastCheckAt: checkedAt, lastError: message } });
+    const nextNotifications = { ...runtime.lastNotified };
+    const nextSnoozed = { ...runtime.snoozedUntil };
+    if (error instanceof NotAuthenticatedError) {
+      const now = new Date();
+      const snoozedAt = nextSnoozed[NOT_AUTHENTICATED_RULE];
+      const isSnoozed = Boolean(snoozedAt && now.getTime() < new Date(snoozedAt).getTime());
+      if (snoozedAt && !isSnoozed) {
+        delete nextSnoozed[NOT_AUTHENTICATED_RULE];
+      }
+      if (!isSnoozed) {
+        const last = nextNotifications[NOT_AUTHENTICATED_RULE];
+        const minIntervalMs = Math.max(10000, config.reminderIntervalSeconds * 1000 - 5000);
+        const due = force || !last || (now.getTime() - new Date(last).getTime()) >= minIntervalMs;
+        if (due) {
+          const prefix = `bizneo-${NOT_AUTHENTICATED_RULE}`;
+          await clearNotificationsWithPrefix(prefix);
+          await createNotification(`${prefix}-${now.getTime()}`, {
+            type: "basic",
+            iconUrl: "res/icons/icon.png",
+            title: t("notAuthenticatedTitle"),
+            message: t("notAuthenticatedMessage"),
+            priority: 2,
+            requireInteraction: true,
+            buttons: [
+              { title: t("openBizneo") },
+              { title: t("snoozeButton", String(config.snoozeMinutes)) }
+            ]
+          });
+          nextNotifications[NOT_AUTHENTICATED_RULE] = now.toISOString();
+        }
+      }
+    }
+    await chrome.storage.local.set({ [STATE_KEY]: {
+      ...runtime,
+      lastNotified: nextNotifications,
+      snoozedUntil: nextSnoozed,
+      lastCheckAt: checkedAt,
+      lastError: message
+    } });
     return { ok: false, checkedAt, error: message };
   }
 }
@@ -256,6 +340,13 @@ chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIn
   const config = await loadConfig();
 
   if (buttonIndex === 0) {
+    if (rule === NOT_AUTHENTICATED_RULE) {
+      if (config.tenant) {
+        await chrome.tabs.create({ url: `https://${config.tenant}.bizneohr.com/` });
+      }
+      await chrome.notifications.clear(notificationId);
+      return;
+    }
     if (rule === "morningBreak") {
       const runtime = await loadRuntime();
       runtime.breakDoneDate = getLocalDateString(new Date(), config.timeZone);

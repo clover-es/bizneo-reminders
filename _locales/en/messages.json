@@ -163,6 +163,12 @@
   "notAuthenticated": {
     "message": "Bizneo session is not authenticated"
   },
+  "notAuthenticatedTitle": {
+    "message": "Bizneo session expired"
+  },
+  "notAuthenticatedMessage": {
+    "message": "Sign in to Bizneo so reminders can keep checking your clock."
+  },
   "httpError": {
     "message": "Bizneo returned HTTP $STATUS$",
     "placeholders": {
